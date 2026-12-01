@@ -1,0 +1,67 @@
+
+name: Test TSETMC Market Categories
+
+on:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Analyze market categories
+        run: |
+          python - <<'PY'
+          import json
+          import urllib.request
+          from collections import Counter, defaultdict
+
+          url = (
+              "https://cdn.tsetmc.com/api/"
+              "ClosingPrice/GetMarketWatch"
+              "?market=0&industrialGroup="
+              "&paperTypes%5B0%5D=1"
+              "&paperTypes%5B1%5D=2"
+              "&paperTypes%5B2%5D=3"
+              "&paperTypes%5B3%5D=4"
+              "&paperTypes%5B4%5D=5"
+              "&paperTypes%5B5%5D=6"
+              "&paperTypes%5B6%5D=7"
+              "&paperTypes%5B7%5D=8"
+              "&paperTypes%5B8%5D=9"
+              "&showTraded=false&withBestLimits=false"
+              "&hEven=0&RefID=0"
+          )
+
+          req = urllib.request.Request(
+              url,
+              headers={"User-Agent": "Mozilla/5.0"}
+          )
+
+          with urllib.request.urlopen(req, timeout=60) as r:
+              data = json.loads(r.read().decode("utf-8"))
+
+          rows = data.get("marketwatch", [])
+
+          print("TOTAL:", len(rows))
+
+          flow_counts = Counter(str(x.get("flow")) for x in rows)
+          print("\nCOUNTS BY FLOW:")
+          print(json.dumps(flow_counts, ensure_ascii=False, indent=2))
+
+          groups = defaultdict(list)
+
+          for x in rows:
+              groups[str(x.get("flow"))].append(x)
+
+          for flow, items in sorted(groups.items()):
+              print("\n========== FLOW", flow, "==========")
+              for x in items[:15]:
+                  print(
+                      x.get("lva"),
+                      "|", x.get("lvc"),
+                      "| insID:", x.get("insID"),
+                      "| cGrValCot:", x.get("cGrValCot"),
+                      "| insCode:", x.get("insCode")
+                  )
+
+          PY
