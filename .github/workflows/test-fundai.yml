@@ -16,21 +16,37 @@ jobs:
           import os
           import json
           import urllib.request
+          import urllib.error
+
+          key = os.environ.get("FUNDAI_API_KEY", "").strip()
+
+          if not key:
+              raise SystemExit(
+                  "ERROR: GitHub secret is empty or unavailable"
+              )
+
+          print("API key is available in GitHub.")
 
           url = "https://fundai.ir/api/data/v1/me/"
           req = urllib.request.Request(
               url,
               headers={
-                  "Authorization": "Bearer " + os.environ["FUNDAI_API_KEY"],
+                  "X-API-Key": key,
                   "Accept": "application/json"
               }
           )
 
-          with urllib.request.urlopen(req, timeout=30) as response:
-              data = json.loads(response.read().decode("utf-8"))
+          try:
+              with urllib.request.urlopen(req, timeout=30) as response:
+                  data = json.loads(response.read().decode("utf-8"))
 
-          account = data.get("data", {})
-          print("Fundai API connection: OK")
-          print("Credits remaining:", account.get("credits"))
-          print("Key type:", account.get("key", {}).get("sandbox"))
+              account = data.get("data", {})
+              print("Fundai API connection: OK")
+              print("Credits remaining:", account.get("credits"))
+              print("Requests today:", account.get("used_today"))
+
+          except urllib.error.HTTPError as e:
+              print("HTTP ERROR:", e.code)
+              print("Response:", e.read().decode("utf-8"))
+              raise SystemExit(1)
           PY
