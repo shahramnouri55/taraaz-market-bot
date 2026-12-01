@@ -1,52 +1,177 @@
 
-import json
-import urllib.request
+name: Test Fund Universe
 
-url = (
-    "https://cdn.tsetmc.com/api/ClosingPrice/GetMarketWatch"
-    "?market=0&industrialGroup="
-    "&paperTypes%5B0%5D=1"
-    "&paperTypes%5B1%5D=2"
-    "&paperTypes%5B2%5D=3"
-    "&paperTypes%5B3%5D=4"
-    "&paperTypes%5B4%5D=5"
-    "&paperTypes%5B5%5D=6"
-    "&paperTypes%5B6%5D=7"
-    "&paperTypes%5B7%5D=8"
-    "&paperTypes%5B8%5D=9"
-    "&showTraded=false&withBestLimits=false"
-    "&hEven=0&RefID=0"
-)
+on:
+  workflow_dispatch:
 
-req = urllib.request.Request(
-    url, headers={"User-Agent": "Mozilla/5.0"}
-)
+jobs:
+  inspect-funds:
+    runs-on: ubuntu-latest
 
-with urllib.request.urlopen(req, timeout=60) as r:
-    rows = json.loads(r.read().decode("utf-8")).get("marketwatch", [])
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
-target_groups = {"51", "52", "5A", "T1", "T2", "TA"}
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
 
-items = [
-    x for x in rows
-    if str(x.get("insID", "")).startswith("IRT")
-    and str(x.get("cGrValCot", "")) in target_groups
-]
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install requests
 
-print("TOTAL CANDIDATE FUNDS:", len(items))
+      - name: Read TSETMC fund universe
+        run: |
+          python - <<'PY'
+          import requests
+          from collections import Counter
 
-for group in sorted(target_groups):
-    selected = [
-        x for x in items
-        if str(x.get("cGrValCot", "")) == group
-    ]
+          URL = "https://cdn.tsetmc.com/api/ClosingPrice/GetMarketWatch"
 
-    print("\n========== GROUP", group, "COUNT:", len(selected), "==========")
+          params = [
+              ("market", "0"),
+              ("industrialGroup", ""),
+              ("paperTypes[0]", "1"),
+              ("paperTypes[1]", "2"),
+              ("paperTypes[2]", "3"),
+              ("paperTypes[3]", "4"),
+              ("paperTypes[4]", "5"),
+              ("paperTypes[5]", "6"),
+              ("paperTypes[6]", "7"),
+              ("paperTypes[7]", "8"),
+              ("paperTypes[8]", "9"),
+              ("showTraded", "false"),
+              ("withBestLimits", "false"),
+              ("hEven", "0"),
+              ("RefID", "0"),
+          ]
 
-    for x in selected:
-        print(
-            x.get("lva"),
-            "|", x.get("lvc"),
-            "|", x.get("insID"),
-            "|", x.get("insCode")
-        )
+          headers = {
+              "User-Agent": "Mozilla/5.0",
+              "Accept": "application/json, text/plain, */*",
+              "Referer": "https://www.tsetmc.com/",
+          }
+
+          print("Connecting to TSETMC...")
+
+          response = requests.get(
+              URL,
+              params=params,
+              headers=headers,
+              timeout=60
+          )
+
+          response.raise_for_status()
+          data = response.json()
+
+          def find_market_rows(obj):
+              if isinstance(obj, dict):
+                  for value in obj.values():
+                      if (
+                          isinstance(value, list)
+                          and value
+                          and isinstance(value[0], dict)
+                          and (
+                              "insID" in value[0]
+                              or "insCode" in value[0]
+                          )
+                      ):
+                          return value
+
+                  for value in obj.values():
+                      result = find_market_rows(value)
+                      if result is not None:
+                          return result
+
+              elif isinstance(obj, list):
+                  if (
+                      obj
+                      and isinstance(obj[0], dict)
+                      and (
+                          "insID" in obj[0]
+                          or "insCode" in obj[0]
+                      )
+                  ):
+                      return obj
+
+                  for value in obj:
+                      result = find_market_rows(value)
+                      if result is not None:
+                          return result
+
+              return None
+
+          market_rows = find_market_rows(data)
+
+          if market_rows is None:
+              print("ERROR: MarketWatch rows not found.")
+              print("Response keys:", list(data.keys()) if isinstance(data, dict) else type(data))
+              raise SystemExit(1)
+
+          print("TOTAL MARKET:", len(market_rows))
+
+          target_groups = {
+              "51", "52", "5A",
+              "T1", "T2", "TA"
+          }
+
+          funds = []
+
+          for row in market_rows:
+              ins_id = str(row.get("insID", "")).strip()
+              group = str(row.get("cGrValCot", "")).strip().upper()
+
+              if not ins_id.startswith("IRT"):
+                  continue
+
+              if group not in target_groups:
+                  continue
+
+              funds.append({
+                  "ticker": row.get("lva", ""),
+                  "name": row.get("lvc", ""),
+                  "insID": ins_id,
+                  "group": group,
+                  "flow": row.get("flow", ""),
+                  "insCode": row.get("insCode", ""),
+                  "price": row.get("pClosing", 0),
+                  "volume": row.get("qTotTran5J", 0),
+              })
+
+          print("TOTAL CANDIDATE FUNDS:", len(funds))
+
+          counts = Counter(item["group"] for item in funds)
+
+          print("\n========== GROUP SUMMARY ==========")
+
+          for group in sorted(target_groups):
+              print(f"{group}: {counts.get(group, 0)}")
+
+          print("\n========== ALL CANDIDATE FUNDS ==========")
+
+          for group in sorted(target_groups):
+              items = [
+                  item for item in funds
+                  if item["group"] == group
+              ]
+
+              if not items:
+                  continue
+
+              print(f"\n--- GROUP {group} | COUNT {len(items)} ---")
+
+              for item in sorted(items, key=lambda x: str(x["ticker"])):
+                  print(
+                      f'{item["ticker"]} | '
+                      f'{item["name"]} | '
+                      f'group={item["group"]} | '
+                      f'flow={item["flow"]} | '
+                      f'insCode={item["insCode"]} | '
+                      f'price={item["price"]} | '
+                      f'volume={item["volume"]}'
+                  )
+
+          print("\n========== FINISHED ==========")
+          PY
