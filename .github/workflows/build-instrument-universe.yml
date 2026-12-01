@@ -13,10 +13,10 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: "3.11"
 
@@ -157,7 +157,7 @@ jobs:
 
               return []
 
-          print("Connecting to TSETMC...")
+          print("Connecting to TSETMC...", flush=True)
 
           response = session.get(
               MARKET_URL,
@@ -171,7 +171,7 @@ jobs:
           if market_rows is None:
               raise RuntimeError("MarketWatch data not found")
 
-          print("TOTAL MARKET:", len(market_rows))
+          print("TOTAL MARKET:", len(market_rows), flush=True)
 
           instruments = {}
 
@@ -217,7 +217,7 @@ jobs:
               key=lambda x: (x["kind"], x["ticker"])
           )
 
-          print("CANDIDATE INSTRUMENTS:", len(items))
+          print("CANDIDATE INSTRUMENTS:", len(items), flush=True)
 
           results = []
 
@@ -298,7 +298,9 @@ jobs:
 
               print(
                   f'PROGRESS {index}/{len(items)} '
-                  f'{item["ticker"]}'
+                  f'{item["ticker"]} '
+                  f'HISTORY={count}',
+                  flush=True
               )
 
               time.sleep(0.15)
@@ -337,40 +339,41 @@ jobs:
               if x["category"] == "NEEDS_REVIEW"
           ]
 
-          print("\n========== FINAL SUMMARY ==========")
-          print("TOTAL CANDIDATES:", len(results))
-          print("SCAN ELIGIBLE:", len(eligible))
-          print("NEEDS REVIEW:", len(review))
+          print("\n========== FINAL SUMMARY ==========", flush=True)
+          print("TOTAL CANDIDATES:", len(results), flush=True)
+          print("SCAN ELIGIBLE:", len(eligible), flush=True)
+          print("NEEDS REVIEW:", len(review), flush=True)
 
-          print("\nBY KIND")
+          print("\nBY KIND", flush=True)
           for key, value in Counter(
               x["kind"] for x in results
           ).items():
-              print(key, value)
+              print(key, value, flush=True)
 
-          print("\nBY CATEGORY")
+          print("\nBY CATEGORY", flush=True)
           for key, value in Counter(
               x["category"] for x in results
           ).items():
-              print(key, value)
+              print(key, value, flush=True)
 
-          print("\nBY ELIGIBILITY")
+          print("\nBY ELIGIBILITY", flush=True)
           for key, value in Counter(
               x["scan_eligible"] for x in results
           ).items():
-              print(key, value)
+              print(key, value, flush=True)
 
-          print("\nREVIEW LIST")
+          print("\nREVIEW LIST", flush=True)
           for x in review:
               print(
                   x["ticker"],
                   "|",
                   x["name"],
                   "|",
-                  x["group"]
+                  x["group"],
+                  flush=True
               )
 
-          print("\nCSV CREATED: data/instrument_universe.csv")
+          print("\nCSV CREATED: data/instrument_universe.csv", flush=True)
           PY
 
       - name: Commit instrument universe
