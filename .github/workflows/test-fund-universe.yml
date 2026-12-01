@@ -4,8 +4,11 @@ name: Test Fund Universe
 on:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
-  inspect-funds:
+  inspect-fund-history:
     runs-on: ubuntu-latest
 
     steps:
@@ -22,15 +25,30 @@ jobs:
           python -m pip install --upgrade pip
           pip install requests
 
-      - name: Read TSETMC fund universe
+      - name: Download fund history from TSETMC
         run: |
           python - <<'PY'
           import requests
+          import time
           from collections import Counter
 
-          URL = "https://cdn.tsetmc.com/api/ClosingPrice/GetMarketWatch"
+          BASE = "https://cdn.tsetmc.com/api"
 
-          params = [
+          MARKET_URL = BASE + "/ClosingPrice/GetMarketWatch"
+          HISTORY_URL = BASE + "/ClosingPrice/GetClosingPriceDailyList"
+
+          TARGET_GROUPS = {
+              "51", "52", "5A",
+              "T1", "T2", "TA"
+          }
+
+          HEADERS = {
+              "User-Agent": "Mozilla/5.0",
+              "Accept": "application/json, text/plain, */*",
+              "Referer": "https://www.tsetmc.com/",
+          }
+
+          PARAMS = [
               ("market", "0"),
               ("industrialGroup", ""),
               ("paperTypes[0]", "1"),
@@ -48,25 +66,10 @@ jobs:
               ("RefID", "0"),
           ]
 
-          headers = {
-              "User-Agent": "Mozilla/5.0",
-              "Accept": "application/json, text/plain, */*",
-              "Referer": "https://www.tsetmc.com/",
-          }
+          session = requests.Session()
+          session.headers.update(HEADERS)
 
-          print("Connecting to TSETMC...")
-
-          response = requests.get(
-              URL,
-              params=params,
-              headers=headers,
-              timeout=60
-          )
-
-          response.raise_for_status()
-          data = response.json()
-
-          def find_market_rows(obj):
+          def find_rows(obj):
               if isinstance(obj, dict):
                   for value in obj.values():
                       if (
@@ -81,7 +84,7 @@ jobs:
                           return value
 
                   for value in obj.values():
-                      result = find_market_rows(value)
+                      result = find_rows(value)
                       if result is not None:
                           return result
 
@@ -97,80 +100,268 @@ jobs:
                       return obj
 
                   for value in obj:
-                      result = find_market_rows(value)
+                      result = find_rows(value)
                       if result is not None:
                           return result
 
               return None
 
-          market_rows = find_market_rows(data)
+          def classify(ticker, description):
+              text = (str(ticker) + " " + str(description)).lower()
+
+              if "اهرمي" in text or "اهرمی" in text:
+                  return "LEVERAGED"
+
+              if "تضمين" in text or "تضمین" in text:
+                  return "GUARANTEE"
+
+              if "مختلط" in text:
+                  return "MIXED"
+
+              if "بخشي" in text or "بخشی" in text:
+                  return "SECTOR"
+
+              if (
+                  "سهام" in text
+                  or "سهامي" in text
+                  or "سهامی" in text
+              ):
+                  return "EQUITY"
+
+              return "NEEDS_REVIEW"
+
+          def get_history(ins_code):
+              url = f"{HISTORY_URL}/{ins_code}/60"
+
+              for attempt in range(3):
+                  try:
+                      response = session.get(
+                          url,
+                          timeout=30
+                      )
+
+                      if response.status_code == 429:
+                          time.sleep(3 * (attempt + 1))
+                          continue
+
+                      response.raise_for_status()
+                      data = response.json()
+
+                      rows = data.get("closingPriceDaily", [])
+
+                      if not isinstance(rows, list):
+                          return []
+
+                      return rows
+
+                  except Exception as exc:
+                      if attempt == 2:
+                          print(
+                              f"API_ERROR insCode={ins_code}: {exc}"
+                          )
+                          return []
+
+                      time.sleep(2 * (attempt + 1))
+
+              return []
+
+          print("Connecting to TSETMC...")
+          market_response = session.get(
+              MARKET_URL,
+              params=PARAMS,
+              timeout=60
+          )
+          market_response.raise_for_status()
+
+          market_data = market_response.json()
+          market_rows = find_rows(market_data)
 
           if market_rows is None:
-              print("ERROR: MarketWatch rows not found.")
-              print("Response keys:", list(data.keys()) if isinstance(data, dict) else type(data))
-              raise SystemExit(1)
+              raise RuntimeError(
+                  "Could not find MarketWatch instruments."
+              )
 
           print("TOTAL MARKET:", len(market_rows))
-
-          target_groups = {
-              "51", "52", "5A",
-              "T1", "T2", "TA"
-          }
 
           funds = []
 
           for row in market_rows:
               ins_id = str(row.get("insID", "")).strip()
-              group = str(row.get("cGrValCot", "")).strip().upper()
+              group = str(
+                  row.get("cGrValCot", "")
+              ).strip().upper()
 
               if not ins_id.startswith("IRT"):
                   continue
 
-              if group not in target_groups:
+              if group not in TARGET_GROUPS:
+                  continue
+
+              ins_code = str(row.get("insCode", "")).strip()
+
+              if not ins_code:
                   continue
 
               funds.append({
-                  "ticker": row.get("lva", ""),
-                  "name": row.get("lvc", ""),
-                  "insID": ins_id,
+                  "ticker": str(row.get("lva", "")).strip(),
+                  "name": str(row.get("lvc", "")).strip(),
                   "group": group,
+                  "insCode": ins_code,
+                  "insID": ins_id,
                   "flow": row.get("flow", ""),
-                  "insCode": row.get("insCode", ""),
-                  "price": row.get("pClosing", 0),
-                  "volume": row.get("qTotTran5J", 0),
               })
 
-          print("TOTAL CANDIDATE FUNDS:", len(funds))
+          # Avoid duplicate insCode requests
+          unique = {}
+          for fund in funds:
+              unique[fund["insCode"]] = fund
 
-          counts = Counter(item["group"] for item in funds)
+          funds = sorted(
+              unique.values(),
+              key=lambda x: (
+                  x["group"],
+                  x["ticker"]
+              )
+          )
 
-          print("\n========== GROUP SUMMARY ==========")
+          print("TOTAL UNIQUE FUNDS:", len(funds))
 
-          for group in sorted(target_groups):
-              print(f"{group}: {counts.get(group, 0)}")
+          results = []
 
-          print("\n========== ALL CANDIDATE FUNDS ==========")
+          for index, fund in enumerate(funds, start=1):
+              history = get_history(fund["insCode"])
 
-          for group in sorted(target_groups):
+              valid = []
+
+              for day in history:
+                  try:
+                      close = float(day.get("pClosing") or 0)
+                      volume = int(day.get("qTotTran5J") or 0)
+                      date = int(day.get("dEven") or 0)
+
+                      if close > 0 and date > 0:
+                          valid.append({
+                              "date": date,
+                              "close": close,
+                              "volume": volume,
+                          })
+
+                  except (ValueError, TypeError):
+                      continue
+
+              valid.sort(
+                  key=lambda x: x["date"],
+                  reverse=True
+              )
+
+              count = len(valid)
+
+              if count:
+                  latest = valid[0]
+                  latest_date = latest["date"]
+                  latest_close = latest["close"]
+                  latest_volume = latest["volume"]
+
+                  last20 = valid[:20]
+
+                  avg_volume = (
+                      sum(x["volume"] for x in last20)
+                      / len(last20)
+                  )
+
+              else:
+                  latest_date = 0
+                  latest_close = 0
+                  latest_volume = 0
+                  avg_volume = 0
+
+              if count >= 20:
+                  history_status = "ENOUGH_HISTORY"
+              elif count > 0:
+                  history_status = "SHORT_HISTORY"
+              else:
+                  history_status = "NO_HISTORY"
+
+              category = classify(
+                  fund["ticker"],
+                  fund["name"]
+              )
+
+              result = {
+                  **fund,
+                  "category": category,
+                  "history_count": count,
+                  "latest_date": latest_date,
+                  "latest_close": latest_close,
+                  "latest_volume": latest_volume,
+                  "avg_volume_20": round(avg_volume),
+                  "history_status": history_status,
+              }
+
+              results.append(result)
+
+              print(
+                  f'PROGRESS {index}/{len(funds)}: '
+                  f'{fund["ticker"]}'
+              )
+
+              time.sleep(0.15)
+
+          print("\n========== HISTORY SUMMARY ==========")
+
+          status_counts = Counter(
+              x["history_status"] for x in results
+          )
+
+          category_counts = Counter(
+              x["category"] for x in results
+          )
+
+          group_counts = Counter(
+              x["group"] for x in results
+          )
+
+          print("\nBY GROUP")
+          for group in sorted(TARGET_GROUPS):
+              print(
+                  f"{group}: {group_counts.get(group, 0)}"
+              )
+
+          print("\nBY HISTORY STATUS")
+          for status, count in sorted(status_counts.items()):
+              print(f"{status}: {count}")
+
+          print("\nBY CATEGORY")
+          for category, count in sorted(category_counts.items()):
+              print(f"{category}: {count}")
+
+          print("\n========== ALL FUND RESULTS ==========")
+
+          for group in sorted(TARGET_GROUPS):
               items = [
-                  item for item in funds
-                  if item["group"] == group
+                  x for x in results
+                  if x["group"] == group
               ]
 
               if not items:
                   continue
 
-              print(f"\n--- GROUP {group} | COUNT {len(items)} ---")
+              print(
+                  f"\n--- GROUP {group} | COUNT {len(items)} ---"
+              )
 
-              for item in sorted(items, key=lambda x: str(x["ticker"])):
+              for x in items:
                   print(
-                      f'{item["ticker"]} | '
-                      f'{item["name"]} | '
-                      f'group={item["group"]} | '
-                      f'flow={item["flow"]} | '
-                      f'insCode={item["insCode"]} | '
-                      f'price={item["price"]} | '
-                      f'volume={item["volume"]}'
+                      f'{x["ticker"]} | '
+                      f'{x["name"]} | '
+                      f'category={x["category"]} | '
+                      f'history={x["history_count"]} | '
+                      f'latest_date={x["latest_date"]} | '
+                      f'close={x["latest_close"]} | '
+                      f'volume={x["latest_volume"]} | '
+                      f'avg20={x["avg_volume_20"]} | '
+                      f'status={x["history_status"]} | '
+                      f'insCode={x["insCode"]}'
                   )
 
           print("\n========== FINISHED ==========")
