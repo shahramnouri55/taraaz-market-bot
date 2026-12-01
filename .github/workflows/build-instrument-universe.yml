@@ -1,0 +1,382 @@
+
+name: Build Instrument Universe
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-universe:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          pip install requests
+
+      - name: Build universe
+        run: |
+          python - <<'PY'
+          import requests
+          import time
+          import csv
+          import os
+          import re
+          from collections import Counter
+
+          BASE = "https://cdn.tsetmc.com/api"
+          MARKET_URL = BASE + "/ClosingPrice/GetMarketWatch"
+          HISTORY_URL = BASE + "/ClosingPrice/GetClosingPriceDailyList"
+
+          STOCK_GROUPS = {"N1", "N2", "G1", "Z1", "1Z", "P1"}
+          FUND_GROUPS = {"51", "5A", "T1", "TA"}
+
+          HEADERS = {
+              "User-Agent": "Mozilla/5.0",
+              "Accept": "application/json, text/plain, */*",
+              "Referer": "https://www.tsetmc.com/",
+          }
+
+          PARAMS = [
+              ("market", "0"),
+              ("industrialGroup", ""),
+              ("paperTypes[0]", "1"),
+              ("paperTypes[1]", "2"),
+              ("paperTypes[2]", "3"),
+              ("paperTypes[3]", "4"),
+              ("paperTypes[4]", "5"),
+              ("paperTypes[5]", "6"),
+              ("paperTypes[6]", "7"),
+              ("paperTypes[7]", "8"),
+              ("paperTypes[8]", "9"),
+              ("showTraded", "false"),
+              ("withBestLimits", "false"),
+              ("hEven", "0"),
+              ("RefID", "0"),
+          ]
+
+          session = requests.Session()
+          session.headers.update(HEADERS)
+
+          def find_rows(obj):
+              if isinstance(obj, dict):
+                  for value in obj.values():
+                      if (
+                          isinstance(value, list)
+                          and value
+                          and isinstance(value[0], dict)
+                          and "insID" in value[0]
+                      ):
+                          return value
+
+                  for value in obj.values():
+                      result = find_rows(value)
+                      if result is not None:
+                          return result
+
+              elif isinstance(obj, list):
+                  if (
+                      obj
+                      and isinstance(obj[0], dict)
+                      and "insID" in obj[0]
+                  ):
+                      return obj
+
+                  for value in obj:
+                      result = find_rows(value)
+                      if result is not None:
+                          return result
+
+              return None
+
+          def normalize(text):
+              text = str(text or "").replace("ي", "ی").replace("ك", "ک")
+              return re.sub(r"\s+", " ", text).strip()
+
+          def classify_fund(ticker, description):
+              text = normalize(description + " " + ticker)
+
+              if "اهرمی" in text or "اهرمي" in text:
+                  return "LEVERAGED"
+
+              if "تضمین" in text or "تضمين" in text:
+                  return "EXCLUDED_GUARANTEE"
+
+              if "مختلط" in text:
+                  return "EXCLUDED_MIXED"
+
+              if "بخشی" in text or "بخشي" in text:
+                  return "SECTOR"
+
+              if "شاخصی" in text or "شاخصي" in text:
+                  return "EQUITY"
+
+              if (
+                  "سهام" in text
+                  or "سهامی" in text
+                  or "سهامي" in text
+                  or re.search(r"-\s*س\s*$", text)
+              ):
+                  return "EQUITY"
+
+              return "NEEDS_REVIEW"
+
+          def get_history(ins_code):
+              url = f"{HISTORY_URL}/{ins_code}/60"
+
+              for attempt in range(3):
+                  try:
+                      response = session.get(url, timeout=30)
+
+                      if response.status_code == 429:
+                          time.sleep(3 * (attempt + 1))
+                          continue
+
+                      response.raise_for_status()
+                      data = response.json()
+                      rows = data.get("closingPriceDaily", [])
+
+                      return rows if isinstance(rows, list) else []
+
+                  except Exception as exc:
+                      if attempt == 2:
+                          print(f"HISTORY_ERROR {ins_code}: {exc}")
+                          return []
+
+                      time.sleep(2 * (attempt + 1))
+
+              return []
+
+          print("Connecting to TSETMC...")
+
+          response = session.get(
+              MARKET_URL,
+              params=PARAMS,
+              timeout=60
+          )
+          response.raise_for_status()
+
+          market_rows = find_rows(response.json())
+
+          if market_rows is None:
+              raise RuntimeError("MarketWatch data not found")
+
+          print("TOTAL MARKET:", len(market_rows))
+
+          instruments = {}
+
+          for row in market_rows:
+              ins_id = str(row.get("insID", "")).strip()
+              ins_code = str(row.get("insCode", "")).strip()
+              group = normalize(row.get("cGrValCot", "")).upper()
+
+              if not ins_id or not ins_code:
+                  continue
+
+              if ins_id.startswith("IRO") and group in STOCK_GROUPS:
+                  kind = "STOCK"
+                  category = "COMMON_STOCK"
+
+              elif ins_id.startswith("IRT") and group in FUND_GROUPS:
+                  kind = "FUND"
+                  category = classify_fund(
+                      normalize(row.get("lva", "")),
+                      normalize(row.get("lvc", ""))
+                  )
+
+              else:
+                  continue
+
+              if kind == "FUND" and category not in {
+                  "EQUITY", "SECTOR", "LEVERAGED", "NEEDS_REVIEW"
+              }:
+                  continue
+
+              instruments[ins_code] = {
+                  "ticker": normalize(row.get("lva", "")),
+                  "name": normalize(row.get("lvc", "")),
+                  "insCode": ins_code,
+                  "insID": ins_id,
+                  "group": group,
+                  "kind": kind,
+                  "category": category,
+              }
+
+          items = sorted(
+              instruments.values(),
+              key=lambda x: (x["kind"], x["ticker"])
+          )
+
+          print("CANDIDATE INSTRUMENTS:", len(items))
+
+          results = []
+
+          for index, item in enumerate(items, start=1):
+              history = get_history(item["insCode"])
+
+              valid = []
+
+              for day in history:
+                  try:
+                      close = float(day.get("pClosing") or 0)
+                      volume = int(day.get("qTotTran5J") or 0)
+                      date = int(day.get("dEven") or 0)
+
+                      if close > 0 and date > 0:
+                          valid.append({
+                              "date": date,
+                              "close": close,
+                              "volume": volume
+                          })
+
+                  except (ValueError, TypeError):
+                      continue
+
+              valid.sort(
+                  key=lambda x: x["date"],
+                  reverse=True
+              )
+
+              count = len(valid)
+
+              if count:
+                  latest = valid[0]
+                  latest_date = latest["date"]
+                  latest_close = latest["close"]
+                  latest_volume = latest["volume"]
+
+                  last20 = valid[:20]
+                  avg_volume = sum(
+                      x["volume"] for x in last20
+                  ) / len(last20)
+
+              else:
+                  latest_date = 0
+                  latest_close = 0
+                  latest_volume = 0
+                  avg_volume = 0
+
+              if count < 20:
+                  history_status = "INSUFFICIENT_HISTORY"
+              else:
+                  history_status = "ENOUGH_HISTORY"
+
+              if latest_close <= 1:
+                  price_status = "INVALID_OR_NOMINAL_PRICE"
+              else:
+                  price_status = "VALID_PRICE"
+
+              eligible = (
+                  history_status == "ENOUGH_HISTORY"
+                  and price_status == "VALID_PRICE"
+                  and item["category"] != "NEEDS_REVIEW"
+              )
+
+              result = {
+                  **item,
+                  "history_count": count,
+                  "latest_date": latest_date,
+                  "latest_close": latest_close,
+                  "latest_volume": latest_volume,
+                  "avg_volume_20": round(avg_volume),
+                  "history_status": history_status,
+                  "price_status": price_status,
+                  "scan_eligible": "YES" if eligible else "NO",
+              }
+
+              results.append(result)
+
+              print(
+                  f'PROGRESS {index}/{len(items)} '
+                  f'{item["ticker"]}'
+              )
+
+              time.sleep(0.15)
+
+          os.makedirs("data", exist_ok=True)
+
+          fields = [
+              "ticker", "name", "kind", "category",
+              "group", "insCode", "insID",
+              "history_count", "latest_date",
+              "latest_close", "latest_volume",
+              "avg_volume_20", "history_status",
+              "price_status", "scan_eligible"
+          ]
+
+          with open(
+              "data/instrument_universe.csv",
+              "w",
+              newline="",
+              encoding="utf-8-sig"
+          ) as file:
+              writer = csv.DictWriter(
+                  file,
+                  fieldnames=fields
+              )
+              writer.writeheader()
+              writer.writerows(results)
+
+          eligible = [
+              x for x in results
+              if x["scan_eligible"] == "YES"
+          ]
+
+          review = [
+              x for x in results
+              if x["category"] == "NEEDS_REVIEW"
+          ]
+
+          print("\n========== FINAL SUMMARY ==========")
+          print("TOTAL CANDIDATES:", len(results))
+          print("SCAN ELIGIBLE:", len(eligible))
+          print("NEEDS REVIEW:", len(review))
+
+          print("\nBY KIND")
+          for key, value in Counter(
+              x["kind"] for x in results
+          ).items():
+              print(key, value)
+
+          print("\nBY CATEGORY")
+          for key, value in Counter(
+              x["category"] for x in results
+          ).items():
+              print(key, value)
+
+          print("\nBY ELIGIBILITY")
+          for key, value in Counter(
+              x["scan_eligible"] for x in results
+          ).items():
+              print(key, value)
+
+          print("\nREVIEW LIST")
+          for x in review:
+              print(
+                  x["ticker"],
+                  "|",
+                  x["name"],
+                  "|",
+                  x["group"]
+              )
+
+          print("\nCSV CREATED: data/instrument_universe.csv")
+          PY
+
+      - name: Commit instrument universe
+        run: |
+          git config user.name "Taraaz Market Bot"
+          git config user.email "actions@users.noreply.github.com"
+          git add data/instrument_universe.csv
+          git commit -m "Build TSETMC instrument universe" || echo "No changes"
+          git push
