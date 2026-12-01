@@ -1,0 +1,108 @@
+
+name: Test Femli Big Money
+
+on:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fetch Femli Big Money
+        env:
+          FUNDAI_API_KEY: ${{ secrets.FUNDAI_API_KEY }}
+        run: |
+          python - <<'PY'
+          import os
+          import json
+          import urllib.request
+          import urllib.parse
+          import urllib.error
+
+          key = os.environ.get("FUNDAI_API_KEY", "").strip()
+          if not key:
+              raise SystemExit("GitHub secret is unavailable")
+
+          symbol = urllib.parse.quote("فملی", safe="")
+          url = (
+              "https://fundai.ir/api/data/v1/companies/"
+              + symbol + "/flow/intraday/"
+          )
+
+          req = urllib.request.Request(
+              url,
+              headers={
+                  "Authorization": "Bearer " + key,
+                  "Accept": "application/json"
+              }
+          )
+
+          try:
+              with urllib.request.urlopen(req, timeout=40) as response:
+                  result = json.loads(
+                      response.read().decode("utf-8")
+                  )
+                  credits = response.headers.get(
+                      "X-Credits-Remaining", "نامشخص"
+                  )
+
+          except urllib.error.HTTPError as e:
+              print("HTTP ERROR:", e.code)
+              print("Response:", e.read().decode("utf-8"))
+              raise SystemExit(1)
+
+          rows = result.get("data", [])
+          meta = result.get("meta", {})
+          moves = meta.get("big_moves", [])
+
+          buys = [
+              x for x in moves if x.get("side") == "buy"
+          ]
+          sells = [
+              x for x in moves if x.get("side") == "sell"
+          ]
+
+          buy_total = sum(x.get("value_rial", 0) for x in buys)
+          sell_total = sum(x.get("value_rial", 0) for x in sells)
+
+          def toman(value):
+              return f"{value / 10:,.0f}"
+
+          print("===== T A R A A Z | FEMLI =====")
+          print("Date:", meta.get("date_jalali"))
+          print("Updated:", meta.get("updated_at"))
+          print("Remaining credits:", credits)
+          print("Big order threshold: 200 million toman")
+          print("--------------------------------")
+          print("Big buys:", len(buys))
+          print("Buy value (toman):", toman(buy_total))
+          print("Big sells:", len(sells))
+          print("Sell value (toman):", toman(sell_total))
+          print("Big money net (toman):", toman(buy_total - sell_total))
+          print("--------------------------------")
+
+          for move in moves:
+              print(
+                  move.get("time"),
+                  move.get("side"),
+                  toman(move.get("value_rial", 0)),
+                  "toman"
+              )
+
+          if rows:
+              last = rows[-1]
+              print("--------------------------------")
+              print(
+                  "Daily individual net flow (toman):",
+                  toman(last.get("day_individual_net_flow_rial") or 0)
+              )
+              print(
+                  "Individual buyer power:",
+                  last.get("day_individual_buyer_power")
+              )
+          else:
+              print("No intraday flow rows returned.")
+
+          print("Meta:", json.dumps(meta, ensure_ascii=False))
+          print("===== TEST COMPLETED =====")
+          PY
