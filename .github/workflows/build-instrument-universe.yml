@@ -24,7 +24,7 @@ jobs:
         run: |
           pip install requests
 
-      - name: Build universe
+      - name: Build and validate instrument universe
         run: |
           python - <<'PY'
           import requests
@@ -35,11 +35,22 @@ jobs:
           from collections import Counter
 
           BASE = "https://cdn.tsetmc.com/api"
-          MARKET_URL = BASE + "/ClosingPrice/GetMarketWatch"
-          HISTORY_URL = BASE + "/ClosingPrice/GetClosingPriceDailyList"
 
-          STOCK_GROUPS = {"N1", "N2", "G1", "Z1", "1Z", "P1"}
-          FUND_GROUPS = {"51", "5A", "T1", "TA"}
+          MARKET_URL = (
+              BASE + "/ClosingPrice/GetMarketWatch"
+          )
+
+          HISTORY_URL = (
+              BASE + "/ClosingPrice/GetClosingPriceDailyList"
+          )
+
+          STOCK_GROUPS = {
+              "N1", "N2", "G1", "Z1", "1Z", "P1"
+          }
+
+          FUND_GROUPS = {
+              "51", "5A", "T1", "TA"
+          }
 
           HEADERS = {
               "User-Agent": "Mozilla/5.0",
@@ -68,8 +79,21 @@ jobs:
           session = requests.Session()
           session.headers.update(HEADERS)
 
+          def normalize(value):
+              value = str(value or "")
+              value = value.replace("ي", "ی")
+              value = value.replace("ك", "ک")
+              return re.sub(r"\s+", " ", value).strip()
+
+          def number(value):
+              try:
+                  return float(value or 0)
+              except (ValueError, TypeError):
+                  return 0.0
+
           def find_rows(obj):
               if isinstance(obj, dict):
+
                   for value in obj.values():
                       if (
                           isinstance(value, list)
@@ -81,10 +105,12 @@ jobs:
 
                   for value in obj.values():
                       result = find_rows(value)
+
                       if result is not None:
                           return result
 
               elif isinstance(obj, list):
+
                   if (
                       obj
                       and isinstance(obj[0], dict)
@@ -94,37 +120,36 @@ jobs:
 
                   for value in obj:
                       result = find_rows(value)
+
                       if result is not None:
                           return result
 
               return None
 
-          def normalize(text):
-              text = str(text or "").replace("ي", "ی").replace("ك", "ک")
-              return re.sub(r"\s+", " ", text).strip()
-
           def classify_fund(ticker, description):
-              text = normalize(description + " " + ticker)
 
-              if "اهرمی" in text or "اهرمي" in text:
+              text = normalize(
+                  description + " " + ticker
+              )
+
+              if "اهرمی" in text:
                   return "LEVERAGED"
 
-              if "تضمین" in text or "تضمين" in text:
+              if "تضمین" in text:
                   return "EXCLUDED_GUARANTEE"
 
               if "مختلط" in text:
                   return "EXCLUDED_MIXED"
 
-              if "بخشی" in text or "بخشي" in text:
+              if "بخشی" in text:
                   return "SECTOR"
 
-              if "شاخصی" in text or "شاخصي" in text:
+              if "شاخصی" in text:
                   return "EQUITY"
 
               if (
                   "سهام" in text
                   or "سهامی" in text
-                  or "سهامي" in text
                   or re.search(r"-\s*س\s*$", text)
               ):
                   return "EQUITY"
@@ -132,79 +157,232 @@ jobs:
               return "NEEDS_REVIEW"
 
           def get_history(ins_code):
+
               url = f"{HISTORY_URL}/{ins_code}/60"
 
               for attempt in range(3):
+
                   try:
-                      response = session.get(url, timeout=30)
+                      response = session.get(
+                          url,
+                          timeout=30
+                      )
 
                       if response.status_code == 429:
                           time.sleep(3 * (attempt + 1))
                           continue
 
                       response.raise_for_status()
-                      data = response.json()
-                      rows = data.get("closingPriceDaily", [])
 
-                      return rows if isinstance(rows, list) else []
+                      data = response.json()
+
+                      rows = data.get(
+                          "closingPriceDaily",
+                          []
+                      )
+
+                      return (
+                          rows
+                          if isinstance(rows, list)
+                          else []
+                      )
 
                   except Exception as exc:
+
                       if attempt == 2:
-                          print(f"HISTORY_ERROR {ins_code}: {exc}")
+                          print(
+                              f"HISTORY_ERROR {ins_code}: {exc}",
+                              flush=True
+                          )
                           return []
 
                       time.sleep(2 * (attempt + 1))
 
               return []
 
-          print("Connecting to TSETMC...", flush=True)
+          def prepare_history(raw_history):
+
+              by_date = {}
+
+              for day in raw_history:
+
+                  try:
+                      date = int(day.get("dEven") or 0)
+
+                      if date <= 0:
+                          continue
+
+                      record = {
+                          "date": date,
+                          "low": number(day.get("priceMin")),
+                          "high": number(day.get("priceMax")),
+                          "close": number(day.get("pClosing")),
+                          "volume": number(day.get("qTotTran5J")),
+                      }
+
+                      by_date[date] = record
+
+                  except Exception:
+                      continue
+
+              return sorted(
+                  by_date.values(),
+                  key=lambda x: x["date"],
+                  reverse=True
+              )
+
+          def validate_floor(history):
+
+              if len(history) < 22:
+                  return False, 0
+
+              recent = history[:22]
+
+              valid_range = [
+                  x for x in recent
+                  if (
+                      x["low"] > 0
+                      and x["high"] >= x["low"]
+                      and x["volume"] > 0
+                  )
+              ]
+
+              last5_valid = all(
+                  x["volume"] > 0
+                  and x["close"] > 0
+                  for x in recent[:5]
+              )
+
+              current_close_valid = (
+                  recent[0]["close"] > 0
+              )
+
+              eligible = (
+                  len(valid_range) >= 18
+                  and last5_valid
+                  and current_close_valid
+              )
+
+              return eligible, len(valid_range)
+
+          def validate_ichimoku(history):
+
+              if len(history) < 52:
+                  return False, 0
+
+              recent = history[:52]
+
+              valid_price_bars = [
+                  x for x in recent
+                  if (
+                      x["low"] > 0
+                      and x["high"] >= x["low"]
+                  )
+              ]
+
+              first10_close_valid = all(
+                  x["close"] > 0
+                  for x in recent[:10]
+              )
+
+              first21_volume_valid = all(
+                  x["volume"] > 0
+                  for x in recent[:21]
+              )
+
+              eligible = (
+                  len(valid_price_bars) == 52
+                  and first10_close_valid
+                  and first21_volume_valid
+              )
+
+              return eligible, len(valid_price_bars)
+
+          print(
+              "Connecting to TSETMC...",
+              flush=True
+          )
 
           response = session.get(
               MARKET_URL,
               params=PARAMS,
               timeout=60
           )
+
           response.raise_for_status()
 
           market_rows = find_rows(response.json())
 
           if market_rows is None:
-              raise RuntimeError("MarketWatch data not found")
+              raise RuntimeError(
+                  "MarketWatch data not found"
+              )
 
-          print("TOTAL MARKET:", len(market_rows), flush=True)
+          print(
+              "TOTAL MARKET:",
+              len(market_rows),
+              flush=True
+          )
 
           instruments = {}
 
           for row in market_rows:
-              ins_id = str(row.get("insID", "")).strip()
-              ins_code = str(row.get("insCode", "")).strip()
-              group = normalize(row.get("cGrValCot", "")).upper()
+
+              ins_id = str(
+                  row.get("insID", "")
+              ).strip()
+
+              ins_code = str(
+                  row.get("insCode", "")
+              ).strip()
+
+              group = normalize(
+                  row.get("cGrValCot", "")
+              ).upper()
 
               if not ins_id or not ins_code:
                   continue
 
-              if ins_id.startswith("IRO") and group in STOCK_GROUPS:
+              ticker = normalize(
+                  row.get("lva", "")
+              )
+
+              name = normalize(
+                  row.get("lvc", "")
+              )
+
+              if (
+                  ins_id.startswith("IRO")
+                  and group in STOCK_GROUPS
+              ):
+
                   kind = "STOCK"
                   category = "COMMON_STOCK"
 
-              elif ins_id.startswith("IRT") and group in FUND_GROUPS:
+              elif (
+                  ins_id.startswith("IRT")
+                  and group in FUND_GROUPS
+              ):
+
                   kind = "FUND"
+
                   category = classify_fund(
-                      normalize(row.get("lva", "")),
-                      normalize(row.get("lvc", ""))
+                      ticker,
+                      name
                   )
 
               else:
                   continue
 
-              if kind == "FUND" and category not in {
-                  "EQUITY", "SECTOR", "LEVERAGED", "NEEDS_REVIEW"
+              if category in {
+                  "EXCLUDED_GUARANTEE",
+                  "EXCLUDED_MIXED"
               }:
                   continue
 
               instruments[ins_code] = {
-                  "ticker": normalize(row.get("lva", "")),
-                  "name": normalize(row.get("lvc", "")),
+                  "ticker": ticker,
+                  "name": name,
                   "insCode": ins_code,
                   "insID": ins_id,
                   "group": group,
@@ -214,84 +392,131 @@ jobs:
 
           items = sorted(
               instruments.values(),
-              key=lambda x: (x["kind"], x["ticker"])
+              key=lambda x: (
+                  x["kind"],
+                  x["ticker"]
+              )
           )
 
-          print("CANDIDATE INSTRUMENTS:", len(items), flush=True)
+          print(
+              "CANDIDATE INSTRUMENTS:",
+              len(items),
+              flush=True
+          )
 
           results = []
 
-          for index, item in enumerate(items, start=1):
-              history = get_history(item["insCode"])
+          for index, item in enumerate(
+              items,
+              start=1
+          ):
 
-              valid = []
-
-              for day in history:
-                  try:
-                      close = float(day.get("pClosing") or 0)
-                      volume = int(day.get("qTotTran5J") or 0)
-                      date = int(day.get("dEven") or 0)
-
-                      if close > 0 and date > 0:
-                          valid.append({
-                              "date": date,
-                              "close": close,
-                              "volume": volume
-                          })
-
-                  except (ValueError, TypeError):
-                      continue
-
-              valid.sort(
-                  key=lambda x: x["date"],
-                  reverse=True
+              raw_history = get_history(
+                  item["insCode"]
               )
 
-              count = len(valid)
+              history = prepare_history(
+                  raw_history
+              )
+
+              count = len(history)
 
               if count:
-                  latest = valid[0]
+
+                  latest = history[0]
+
                   latest_date = latest["date"]
                   latest_close = latest["close"]
                   latest_volume = latest["volume"]
 
-                  last20 = valid[:20]
-                  avg_volume = sum(
-                      x["volume"] for x in last20
-                  ) / len(last20)
+                  last20 = history[:20]
+
+                  avg_volume = (
+                      sum(
+                          x["volume"]
+                          for x in last20
+                      ) / len(last20)
+                  )
 
               else:
+
                   latest_date = 0
                   latest_close = 0
                   latest_volume = 0
                   avg_volume = 0
 
-              if count < 20:
-                  history_status = "INSUFFICIENT_HISTORY"
+              floor_ok, floor_bars = validate_floor(
+                  history
+              )
+
+              ichimoku_ok, ichimoku_bars = (
+                  validate_ichimoku(history)
+              )
+
+              if count < 22:
+                  history_status = "INSUFFICIENT_22_DAYS"
+              elif count < 52:
+                  history_status = "ENOUGH_22_ONLY"
               else:
-                  history_status = "ENOUGH_HISTORY"
+                  history_status = "ENOUGH_52_DAYS"
 
               if latest_close <= 1:
                   price_status = "INVALID_OR_NOMINAL_PRICE"
               else:
                   price_status = "VALID_PRICE"
 
-              eligible = (
-                  history_status == "ENOUGH_HISTORY"
-                  and price_status == "VALID_PRICE"
-                  and item["category"] != "NEEDS_REVIEW"
+              classification_ok = (
+                  item["category"] != "NEEDS_REVIEW"
+              )
+
+              floor_scan = (
+                  floor_ok
+                  and latest_close > 1
+                  and classification_ok
+              )
+
+              ichimoku_scan = (
+                  ichimoku_ok
+                  and latest_close > 1
+                  and classification_ok
               )
 
               result = {
                   **item,
+
                   "history_count": count,
                   "latest_date": latest_date,
                   "latest_close": latest_close,
                   "latest_volume": latest_volume,
                   "avg_volume_20": round(avg_volume),
+
+                  "valid_floor_bars": floor_bars,
+                  "valid_ichimoku_bars": ichimoku_bars,
+
                   "history_status": history_status,
                   "price_status": price_status,
-                  "scan_eligible": "YES" if eligible else "NO",
+
+                  "floor_data_eligible": (
+                      "YES" if floor_ok else "NO"
+                  ),
+
+                  "ichimoku_data_eligible": (
+                      "YES" if ichimoku_ok else "NO"
+                  ),
+
+                  "classification_status": (
+                      "APPROVED"
+                      if classification_ok
+                      else "NEEDS_REVIEW"
+                  ),
+
+                  "floor_scan_eligible": (
+                      "YES" if floor_scan else "NO"
+                  ),
+
+                  "ichimoku_scan_eligible": (
+                      "YES" if ichimoku_scan else "NO"
+                  ),
               }
 
               results.append(result)
@@ -299,7 +524,9 @@ jobs:
               print(
                   f'PROGRESS {index}/{len(items)} '
                   f'{item["ticker"]} '
-                  f'HISTORY={count}',
+                  f'HISTORY={count} '
+                  f'FLOOR={floor_ok} '
+                  f'ICHIMOKU={ichimoku_ok}',
                   flush=True
               )
 
@@ -308,30 +535,54 @@ jobs:
           os.makedirs("data", exist_ok=True)
 
           fields = [
-              "ticker", "name", "kind", "category",
-              "group", "insCode", "insID",
-              "history_count", "latest_date",
-              "latest_close", "latest_volume",
-              "avg_volume_20", "history_status",
-              "price_status", "scan_eligible"
+              "ticker",
+              "name",
+              "kind",
+              "category",
+              "group",
+              "insCode",
+              "insID",
+              "history_count",
+              "latest_date",
+              "latest_close",
+              "latest_volume",
+              "avg_volume_20",
+              "valid_floor_bars",
+              "valid_ichimoku_bars",
+              "history_status",
+              "price_status",
+              "floor_data_eligible",
+              "ichimoku_data_eligible",
+              "classification_status",
+              "floor_scan_eligible",
+              "ichimoku_scan_eligible",
           ]
 
-          with open(
-              "data/instrument_universe.csv",
-              "w",
-              newline="",
-              encoding="utf-8-sig"
-          ) as file:
-              writer = csv.DictWriter(
-                  file,
-                  fieldnames=fields
-              )
-              writer.writeheader()
-              writer.writerows(results)
+          def save_csv(path, rows):
 
-          eligible = [
+              with open(
+                  path,
+                  "w",
+                  newline="",
+                  encoding="utf-8-sig"
+              ) as file:
+
+                  writer = csv.DictWriter(
+                      file,
+                      fieldnames=fields
+                  )
+
+                  writer.writeheader()
+                  writer.writerows(rows)
+
+          floor_universe = [
               x for x in results
-              if x["scan_eligible"] == "YES"
+              if x["floor_scan_eligible"] == "YES"
+          ]
+
+          ichimoku_universe = [
+              x for x in results
+              if x["ichimoku_scan_eligible"] == "YES"
           ]
 
           review = [
@@ -339,31 +590,101 @@ jobs:
               if x["category"] == "NEEDS_REVIEW"
           ]
 
-          print("\n========== FINAL SUMMARY ==========", flush=True)
-          print("TOTAL CANDIDATES:", len(results), flush=True)
-          print("SCAN ELIGIBLE:", len(eligible), flush=True)
-          print("NEEDS REVIEW:", len(review), flush=True)
+          save_csv(
+              "data/instrument_universe.csv",
+              results
+          )
+
+          save_csv(
+              "data/floor_scan_universe.csv",
+              floor_universe
+          )
+
+          save_csv(
+              "data/ichimoku_scan_universe.csv",
+              ichimoku_universe
+          )
+
+          save_csv(
+              "data/instrument_review.csv",
+              review
+          )
+
+          print(
+              "\n========== FINAL SUMMARY ==========",
+              flush=True
+          )
+
+          print(
+              "TOTAL CANDIDATES:",
+              len(results),
+              flush=True
+          )
+
+          print(
+              "FLOOR DATA ELIGIBLE:",
+              sum(
+                  x["floor_data_eligible"] == "YES"
+                  for x in results
+              ),
+              flush=True
+          )
+
+          print(
+              "ICHIMOKU DATA ELIGIBLE:",
+              sum(
+                  x["ichimoku_data_eligible"] == "YES"
+                  for x in results
+              ),
+              flush=True
+          )
+
+          print(
+              "FLOOR SCAN UNIVERSE:",
+              len(floor_universe),
+              flush=True
+          )
+
+          print(
+              "ICHIMOKU SCAN UNIVERSE:",
+              len(ichimoku_universe),
+              flush=True
+          )
+
+          print(
+              "NEEDS REVIEW:",
+              len(review),
+              flush=True
+          )
 
           print("\nBY KIND", flush=True)
+
           for key, value in Counter(
               x["kind"] for x in results
           ).items():
-              print(key, value, flush=True)
+
+              print(
+                  key,
+                  value,
+                  flush=True
+              )
 
           print("\nBY CATEGORY", flush=True)
+
           for key, value in Counter(
               x["category"] for x in results
           ).items():
-              print(key, value, flush=True)
 
-          print("\nBY ELIGIBILITY", flush=True)
-          for key, value in Counter(
-              x["scan_eligible"] for x in results
-          ).items():
-              print(key, value, flush=True)
+              print(
+                  key,
+                  value,
+                  flush=True
+              )
 
           print("\nREVIEW LIST", flush=True)
+
           for x in review:
+
               print(
                   x["ticker"],
                   "|",
@@ -373,13 +694,43 @@ jobs:
                   flush=True
               )
 
-          print("\nCSV CREATED: data/instrument_universe.csv", flush=True)
+          print(
+              "\nFILES CREATED:",
+              flush=True
+          )
+
+          print(
+              "data/instrument_universe.csv",
+              flush=True
+          )
+
+          print(
+              "data/floor_scan_universe.csv",
+              flush=True
+          )
+
+          print(
+              "data/ichimoku_scan_universe.csv",
+              flush=True
+          )
+
+          print(
+              "data/instrument_review.csv",
+              flush=True
+          )
+
           PY
 
       - name: Commit instrument universe
         run: |
           git config user.name "Taraaz Market Bot"
           git config user.email "actions@users.noreply.github.com"
+
           git add data/instrument_universe.csv
-          git commit -m "Build TSETMC instrument universe" || echo "No changes"
+          git add data/floor_scan_universe.csv
+          git add data/ichimoku_scan_universe.csv
+          git add data/instrument_review.csv
+
+          git commit -m "Validate TSETMC instrument universe" || echo "No changes"
+
           git push
