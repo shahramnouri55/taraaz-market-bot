@@ -1,0 +1,3 @@
+﻿signal_date,ticker,company_name,insCode,kind,category,signal_price,range_pct,range_low,range_high,avg_volume,volume_5_days,volume_ratio,range_position,valid_range_days,next_day_date,next_day_open,future_close_5,return_5_pct,future_close_10,return_10_pct,future_close_20,return_20_pct
+20261201,دارو,کارخانجات‌داروپخش‌,67988012428906654,STOCK,COMMON_STOCK,10780.0,18.77,10440.0,12400.0,57088252,336486202,1.179,17.35,22,,,,,,,,
+20261201,شفا,سرمایه گذاری شفادارو,36899214178084525,STOCK,COMMON_STOCK,71050.0,19.41,68690.0,82020.0,3513274,28089318,1.599,17.7,18,,,,,,,,
