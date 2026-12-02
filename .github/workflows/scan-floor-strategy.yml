@@ -1,0 +1,591 @@
+
+name: Scan Floor Strategy
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  scan-floor:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          pip install requests
+
+      - name: Run Floor Strategy Scanner
+        run: |
+          python - <<'PY'
+          import requests
+          import csv
+          import os
+          import time
+          from collections import Counter
+
+          HISTORY_URL = (
+              "https://cdn.tsetmc.com/api/"
+              "ClosingPrice/GetClosingPriceDailyList"
+          )
+
+          INPUT_FILE = "data/floor_scan_universe.csv"
+          SIGNAL_FILE = "data/floor_signals.csv"
+          LATEST_FILE = "data/floor_scan_latest.csv"
+
+          HEADERS = {
+              "User-Agent": "Mozilla/5.0",
+              "Accept": "application/json, text/plain, */*",
+              "Referer": "https://www.tsetmc.com/",
+          }
+
+          session = requests.Session()
+          session.headers.update(HEADERS)
+
+          def num(value):
+              try:
+                  return float(value or 0)
+              except (ValueError, TypeError):
+                  return 0.0
+
+          def get_history(ins_code):
+
+              url = f"{HISTORY_URL}/{ins_code}/60"
+
+              for attempt in range(3):
+                  try:
+                      response = session.get(
+                          url,
+                          timeout=30
+                      )
+
+                      if response.status_code == 429:
+                          time.sleep(3 * (attempt + 1))
+                          continue
+
+                      response.raise_for_status()
+
+                      data = response.json()
+
+                      rows = data.get(
+                          "closingPriceDaily",
+                          []
+                      )
+
+                      if not isinstance(rows, list):
+                          return []
+
+                      rows = [
+                          x for x in rows
+                          if int(x.get("dEven") or 0) > 0
+                      ]
+
+                      rows.sort(
+                          key=lambda x: int(x["dEven"]),
+                          reverse=True
+                      )
+
+                      return rows
+
+                  except Exception as exc:
+
+                      if attempt == 2:
+                          print(
+                              f"HISTORY ERROR {ins_code}: {exc}",
+                              flush=True
+                          )
+                          return []
+
+                      time.sleep(2 * (attempt + 1))
+
+              return []
+
+          def evaluate_floor(history):
+
+              n = 22
+
+              if len(history) < n:
+                  return None
+
+              low = float("inf")
+              high = 0
+              valid = 0
+
+              # محاسبه کف و سقف 22 روزه
+              for day in history[:n]:
+
+                  price_min = num(day.get("priceMin"))
+                  price_max = num(day.get("priceMax"))
+                  volume = num(day.get("qTotTran5J"))
+
+                  if (
+                      price_min <= 0
+                      or price_max < price_min
+                      or volume <= 0
+                  ):
+                      continue
+
+                  low = min(low, price_min)
+                  high = max(high, price_max)
+                  valid += 1
+
+              if valid < 18 or low == float("inf"):
+                  return None
+
+              if high <= low:
+                  return None
+
+              # دامنه نوسان
+              range_pct = 100 * (high / low - 1)
+
+              if range_pct < 15 or range_pct > 20:
+                  return None
+
+              # قیمت پایانی امروز
+              current_price = num(
+                  history[0].get("pClosing")
+              )
+
+              if current_price <= 0:
+                  return None
+
+              # موقعیت قیمت در محدوده
+              range_position = (
+                  100 * (current_price - low) / (high - low)
+              )
+
+              if range_position > 30 or range_position < 0:
+                  return None
+
+              # میانگین حجم ماه
+              total_volume = 0
+              volume_days = 0
+
+              for day in history[:n]:
+
+                  volume = num(
+                      day.get("qTotTran5J")
+                  )
+
+                  if volume > 0:
+                      total_volume += volume
+                      volume_days += 1
+
+              if volume_days < 18:
+                  return None
+
+              avg_volume = total_volume / volume_days
+
+              # حجم پنج روز اخیر
+              volume_5_days = 0
+              valid_5_days = 0
+
+              for day in history[:5]:
+
+                  volume = num(
+                      day.get("qTotTran5J")
+                  )
+
+                  if volume > 0:
+                      volume_5_days += volume
+                      valid_5_days += 1
+
+              if valid_5_days < 5:
+                  return None
+
+              # شرط حجم
+              volume_condition = (
+                  volume_5_days >= avg_volume * 5 * 1.1
+              )
+
+              if not volume_condition:
+                  return None
+
+              return {
+                  "signal_date": str(
+                      history[0].get("dEven")
+                  ),
+                  "signal_price": current_price,
+                  "range_pct": round(range_pct, 2),
+                  "range_low": low,
+                  "range_high": high,
+                  "avg_volume": round(avg_volume),
+                  "volume_5_days": round(volume_5_days),
+                  "range_position": round(range_position, 2),
+                  "volume_ratio": round(
+                      volume_5_days / (avg_volume * 5),
+                      3
+                  ) if avg_volume > 0 else 0,
+                  "valid_range_days": valid,
+              }
+
+          SIGNAL_FIELDS = [
+              "signal_date",
+              "ticker",
+              "company_name",
+              "insCode",
+              "kind",
+              "category",
+              "signal_price",
+              "range_pct",
+              "range_low",
+              "range_high",
+              "avg_volume",
+              "volume_5_days",
+              "volume_ratio",
+              "range_position",
+              "valid_range_days",
+              "next_day_date",
+              "next_day_open",
+              "future_close_5",
+              "return_5_pct",
+              "future_close_10",
+              "return_10_pct",
+              "future_close_20",
+              "return_20_pct",
+          ]
+
+          os.makedirs("data", exist_ok=True)
+
+          if not os.path.exists(INPUT_FILE):
+              raise RuntimeError(
+                  f"Input file not found: {INPUT_FILE}"
+              )
+
+          with open(
+              INPUT_FILE,
+              "r",
+              encoding="utf-8-sig"
+          ) as file:
+
+              universe = list(
+                  csv.DictReader(file)
+              )
+
+          universe = [
+              x for x in universe
+              if x.get("insCode")
+              and x.get("floor_scan_eligible", "YES") == "YES"
+          ]
+
+          if not universe:
+              raise RuntimeError(
+                  "No eligible instruments in floor universe"
+              )
+
+          print(
+              "FLOOR UNIVERSE:",
+              len(universe),
+              flush=True
+          )
+
+          # بارگذاری دفتر سیگنال‌های قبلی
+          if os.path.exists(SIGNAL_FILE):
+
+              with open(
+                  SIGNAL_FILE,
+                  "r",
+                  encoding="utf-8-sig"
+              ) as file:
+
+                  old_signals = list(
+                      csv.DictReader(file)
+                  )
+
+          else:
+              old_signals = []
+
+          signal_map = {}
+
+          for row in old_signals:
+
+              key = (
+                  row.get("insCode", "")
+                  + "|"
+                  + row.get("signal_date", "")
+              )
+
+              signal_map[key] = row
+
+          latest_signals = []
+          histories = {}
+
+          # اسکن نمادها
+          for index, item in enumerate(
+              universe,
+              start=1
+          ):
+
+              ins_code = item["insCode"]
+
+              history = get_history(ins_code)
+
+              histories[ins_code] = history
+
+              result = evaluate_floor(history)
+
+              if result is not None:
+
+                  signal = {
+                      **result,
+                      "ticker": item.get("ticker", ""),
+                      "company_name": item.get("name", ""),
+                      "insCode": ins_code,
+                      "kind": item.get("kind", ""),
+                      "category": item.get("category", ""),
+                  }
+
+                  latest_signals.append(signal)
+
+                  key = (
+                      ins_code
+                      + "|"
+                      + result["signal_date"]
+                  )
+
+                  if key not in signal_map:
+
+                      signal_map[key] = {
+                          **signal,
+                          "next_day_date": "",
+                          "next_day_open": "",
+                          "future_close_5": "",
+                          "return_5_pct": "",
+                          "future_close_10": "",
+                          "return_10_pct": "",
+                          "future_close_20": "",
+                          "return_20_pct": "",
+                      }
+
+                      print(
+                          "NEW SIGNAL:",
+                          signal["ticker"],
+                          signal["signal_date"],
+                          signal["signal_price"],
+                          flush=True
+                      )
+
+              print(
+                  f'PROGRESS {index}/{len(universe)} '
+                  f'{item.get("ticker", "")} '
+                  f'SIGNAL={"YES" if result else "NO"}',
+                  flush=True
+              )
+
+              time.sleep(0.15)
+
+          # تکمیل قیمت‌های روز بعد و بازده آینده
+          for key, signal in signal_map.items():
+
+              ins_code = signal.get("insCode", "")
+              history = histories.get(ins_code)
+
+              if history is None:
+                  history = get_history(ins_code)
+                  histories[ins_code] = history
+
+              signal_date = str(
+                  signal.get("signal_date", "")
+              )
+
+              date_index = next(
+                  (
+                      i for i, day in enumerate(history)
+                      if str(day.get("dEven")) == signal_date
+                  ),
+                  None
+              )
+
+              if date_index is None:
+                  continue
+
+              signal_price = num(
+                  signal.get("signal_price")
+              )
+
+              # روز معاملاتی بعد از سیگنال
+              next_index = date_index - 1
+
+              if next_index >= 0:
+
+                  next_day = history[next_index]
+
+                  next_open = num(
+                      next_day.get("priceFirst")
+                  )
+
+                  if next_open > 0:
+
+                      signal["next_day_date"] = str(
+                          next_day.get("dEven")
+                      )
+
+                      signal["next_day_open"] = next_open
+
+              # قیمت پایانی 5، 10 و 20 جلسه بعد
+              for days in (5, 10, 20):
+
+                  target_index = date_index - days
+
+                  if target_index < 0:
+                      continue
+
+                  future_close = num(
+                      history[target_index].get("pClosing")
+                  )
+
+                  if future_close <= 0:
+                      continue
+
+                  return_pct = (
+                      (future_close / signal_price) - 1
+                  ) * 100
+
+                  signal[f"future_close_{days}"] = future_close
+
+                  signal[f"return_{days}_pct"] = round(
+                      return_pct,
+                      2
+                  )
+
+          # خروجی سیگنال‌های آخرین اجرا
+          latest_signals.sort(
+              key=lambda x: (
+                  x["signal_date"],
+                  x["ticker"]
+              )
+          )
+
+          with open(
+              LATEST_FILE,
+              "w",
+              newline="",
+              encoding="utf-8-sig"
+          ) as file:
+
+              writer = csv.DictWriter(
+                  file,
+                  fieldnames=SIGNAL_FIELDS
+              )
+
+              writer.writeheader()
+              writer.writerows(latest_signals)
+
+          # ذخیره دفتر دائمی سیگنال‌ها
+          all_signals = list(
+              signal_map.values()
+          )
+
+          all_signals.sort(
+              key=lambda x: (
+                  x.get("signal_date", ""),
+                  x.get("ticker", "")
+              )
+          )
+
+          with open(
+              SIGNAL_FILE,
+              "w",
+              newline="",
+              encoding="utf-8-sig"
+          ) as file:
+
+              writer = csv.DictWriter(
+                  file,
+                  fieldnames=SIGNAL_FIELDS,
+                  extrasaction="ignore"
+              )
+
+              writer.writeheader()
+              writer.writerows(all_signals)
+
+          print(
+              "\n========== FLOOR SCAN SUMMARY ==========",
+              flush=True
+          )
+
+          print(
+              "UNIVERSE SIZE:",
+              len(universe),
+              flush=True
+          )
+
+          print(
+              "SIGNALS TODAY:",
+              len(latest_signals),
+              flush=True
+          )
+
+          print(
+              "TOTAL HISTORICAL SIGNALS:",
+              len(all_signals),
+              flush=True
+          )
+
+          print(
+              "BY KIND:",
+              dict(
+                  Counter(
+                      x["kind"]
+                      for x in latest_signals
+                  )
+              ),
+              flush=True
+          )
+
+          print(
+              "\nLATEST SIGNALS:",
+              flush=True
+          )
+
+          for x in latest_signals:
+
+              print(
+                  x["ticker"],
+                  "|",
+                  x["company_name"],
+                  "|",
+                  "PRICE:",
+                  x["signal_price"],
+                  "|",
+                  "RANGE:",
+                  x["range_pct"],
+                  "|",
+                  "POSITION:",
+                  x["range_position"],
+                  "|",
+                  "VOLUME RATIO:",
+                  x["volume_ratio"],
+                  flush=True
+              )
+
+          print(
+              "\nFILES CREATED:",
+              flush=True
+          )
+
+          print(LATEST_FILE, flush=True)
+          print(SIGNAL_FILE, flush=True)
+
+          PY
+
+      - name: Commit floor scan results
+        run: |
+          git config user.name "Taraaz Market Bot"
+          git config user.email "actions@users.noreply.github.com"
+
+          git add data/floor_scan_latest.csv
+          git add data/floor_signals.csv
+
+          git commit -m "Run floor strategy scan" || echo "No changes"
+
+          git push
